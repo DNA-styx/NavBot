@@ -216,11 +216,13 @@ public:
 	enum ElevatorState : int
 	{
 		NOT_USING_ELEVATOR = 0, // not using an elevator
+		WAIT_ELEVATOR_FULL, // elevator hit max bot capacity, wait
 		MOVE_TO_WAIT_POS, // moving to wait position
 		CALL_ELEVATOR, // call the elevator if needed
 		WAIT_FOR_ELEVATOR, // waiting for the elevator to arrive on this floor
 		ENTER_ELEVATOR, // enter the elevator
 		OPERATE_ELEVATOR, // operate the elevator
+		WAIT_FOR_RIDERS, // wait for more bots to enter the elevator
 		RIDE_ELEVATOR, // wait for the elevator to move
 		EXIT_ELEVATOR, // move out of the elevator
 
@@ -751,14 +753,11 @@ protected:
 	virtual void ElevatorUpdate();
 	virtual void ObstacleBreakUpdate();
 
-	void CleanUpElevator()
-	{
-		m_elevator = nullptr;
-		m_fromFloor = nullptr;
-		m_toFloor = nullptr;
-		m_elevatorTimeout.Invalidate();
-		SetDesiredSpeed(GetRunSpeed());
-	}
+	/**
+	 * @brief Resets the use elevator variables.
+	 * @param oldState The elevator use state the bot was in.
+	 */
+	void CleanUpElevator(ElevatorState oldState);
 
 	// Bot has completed a jump
 	void OnJumpComplete();
@@ -839,30 +838,15 @@ private:
 
 	/* Elevator FSM */
 
+	ElevatorState EState_WaitElevatorFull();
 	ElevatorState EState_MoveToWaitPosition();
 	ElevatorState EState_CallElevator();
 	ElevatorState EState_WaitForElevator();
 	ElevatorState EState_EnterElevator();
 	ElevatorState EState_OperateElevator();
+	ElevatorState EState_WaitForRiders();
 	ElevatorState EState_RideElevator();
 	ElevatorState EState_ExitElevator();
-
-	// Result of checking what teammates on the same elevator floor are doing with a button.
-	enum class ElevatorButtonStatus : int
-	{
-		BUTTON_FREE = 0, // no teammate is handling the button, press it
-		BUTTON_PRESSED, // a teammate already pressed the button
-		BUTTON_TEAMMATE_NEARER, // a teammate nearer the button is about to press it
-	};
-
-	/**
-	 * @brief Checks if a teammate using the same elevator floor is handling the given button.
-	 * @param button The elevator button.
-	 * @param pressingState Elevator state of a bot that is going to press the button.
-	 * @param pressedState Elevator state of a bot that has pressed the button.
-	 * @return Button status.
-	 */
-	ElevatorButtonStatus GetElevatorButtonStatus(CBaseEntity* button, ElevatorState pressingState, ElevatorState pressedState) const;
 
 	StrafeJumpState StrafeJump_Init();
 	StrafeJumpState StrafeJump_ToMidPoint();

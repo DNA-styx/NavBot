@@ -1753,17 +1753,35 @@ void IMovement::UseElevator(const CNavElevator* elevator, const CNavArea* from, 
 		return;
 	}
 
+	CBaseBot* bot = GetBot();
 	m_elevator = elevator;
 	m_fromFloor = from->GetMyElevatorFloor();
 	m_toFloor = to->GetMyElevatorFloor();
 	m_elevatorTimeout.Invalidate();
-	m_elevatorState = ElevatorState::MOVE_TO_WAIT_POS;
+
+	if (elevator->GetNumRiders() >= m_fromFloor->max_riders)
+	{
+		m_elevatorState = ElevatorState::WAIT_ELEVATOR_FULL;
+	}
+	else
+	{
+		m_elevatorState = ElevatorState::MOVE_TO_WAIT_POS;
+		// 1 minute for each number of supported riders
+		elevator->OperateElevator(bot, 60.0f * m_fromFloor->max_riders);
+		elevator->AddRider();
+
+		if (!elevator->IsOperator(bot))
+		{
+			elevator->WaitForRider(3.0f);
+		}
+	}
+	
 	SetDesiredSpeed(GetRunSpeed() * IMovement::ELEV_MOVESPEED_SCALE);
 
-	if (GetBot()->IsDebugging(BOTDEBUG_MOVEMENT))
+	if (bot->IsDebugging(BOTDEBUG_MOVEMENT))
 	{
-		GetBot()->DebugPrintToConsole(255, 105, 180, "%s Use Elevator #%i to go from area #%i to area #%i!\n", GetBot()->GetDebugIdentifier(), 
-			m_elevator->GetID(), from->GetID(), to->GetID());
+		bot->DebugPrintToConsole(255, 105, 180, "%s Use Elevator #%i to go from area #%i to area #%i! Max riders on this floor: %i\n", 
+			bot->GetDebugIdentifier(), m_elevator->GetID(), from->GetID(), to->GetID(), m_fromFloor->max_riders);
 	}
 }
 
@@ -2333,6 +2351,9 @@ void IMovement::ElevatorUpdate()
 	case IMovement::MOVE_TO_WAIT_POS:
 		m_elevatorState = EState_MoveToWaitPosition();
 		break;
+	case IMovement::WAIT_ELEVATOR_FULL:
+		m_elevatorState = EState_WaitElevatorFull();
+		break;
 	case IMovement::CALL_ELEVATOR:
 		m_elevatorState = EState_CallElevator();
 		break;
@@ -2345,6 +2366,9 @@ void IMovement::ElevatorUpdate()
 	case IMovement::OPERATE_ELEVATOR:
 		m_elevatorState = EState_OperateElevator();
 		break;
+	case IMovement::WAIT_FOR_RIDERS:
+		m_elevatorState = EState_WaitForRiders();
+		break;
 	case IMovement::RIDE_ELEVATOR:
 		m_elevatorState = EState_RideElevator();
 		break;
@@ -2352,7 +2376,7 @@ void IMovement::ElevatorUpdate()
 		m_elevatorState = EState_ExitElevator();
 		break;
 	default:
-		CleanUpElevator();
+		CleanUpElevator(initialState);
 		return;
 	}
 
@@ -2364,7 +2388,7 @@ void IMovement::ElevatorUpdate()
 	// transition to not using elevator state
 	if (m_elevatorState == NOT_USING_ELEVATOR)
 	{
-		CleanUpElevator();
+		CleanUpElevator(initialState);
 	}
 }
 
@@ -2439,6 +2463,25 @@ void IMovement::ObstacleBreakUpdate()
 			bot->GetCombatInterface()->DoPrimaryAttack();
 		}
 	}
+}
+
+void IMovement::CleanUpElevator(ElevatorState oldState)
+{
+	if (oldState != ElevatorState::WAIT_ELEVATOR_FULL)
+	{
+		m_elevator->RemoveRider();
+
+		if (m_elevator->GetNumRiders() <= 0)
+		{
+			m_elevator->ResetElevator(1.0f);
+		}
+	}
+
+	m_elevator = nullptr;
+	m_fromFloor = nullptr;
+	m_toFloor = nullptr;
+	m_elevatorTimeout.Invalidate();
+	SetDesiredSpeed(GetRunSpeed());
 }
 
 void IMovement::OnJumpComplete()
@@ -3170,6 +3213,31 @@ void IMovement::OnLadderStateChanged(LadderState oldState, LadderState newState)
 	}
 }
 
+IMovement::ElevatorState IMovement::EState_WaitElevatorFull()
+{
+	if (!m_elevatorTimeout.HasStarted())
+	{
+		m_elevatorTimeout.StartRandom(10.0f, 20.0f);
+	}
+
+	if (m_elevatorTimeout.IsElapsed())
+	{
+		// try to look for an alternative route.
+		AddCostModArea(m_fromFloor->GetArea(), 50.0f, 5.0f);
+
+		return ElevatorState::NOT_USING_ELEVATOR;
+	}
+
+	// wait for everybody to exit the elevator
+	if (m_elevator->GetNumRiders() == 0)
+	{
+		// do a full reset
+		return ElevatorState::NOT_USING_ELEVATOR;
+	}
+
+	return ElevatorState::WAIT_ELEVATOR_FULL;
+}
+
 IMovement::ElevatorState IMovement::EState_MoveToWaitPosition()
 {
 	/* The first state for riding elevators. 
@@ -3214,59 +3282,16 @@ IMovement::ElevatorState IMovement::EState_MoveToWaitPosition()
 	return ElevatorState::MOVE_TO_WAIT_POS;
 }
 
-IMovement::ElevatorButtonStatus IMovement::GetElevatorButtonStatus(CBaseEntity* button, ElevatorState pressingState, ElevatorState pressedState) const
-{
-	CBaseBot* me = GetBot();
-	const int myTeam = me->GetCurrentTeamIndex();
-	const int myIndex = me->GetIndex();
-	const Vector buttonPos = UtilHelpers::getWorldSpaceCenter(button);
-	const float myRange = (buttonPos - me->GetEyeOrigin()).Length();
-	ElevatorButtonStatus status = ElevatorButtonStatus::BUTTON_FREE;
-
-	auto func = [this, &me, &myTeam, &myIndex, &buttonPos, &myRange, &status, &pressingState, &pressedState](CBaseBot* other) {
-		if (status == ElevatorButtonStatus::BUTTON_PRESSED || other == me)
-		{
-			return;
-		}
-
-		if (other->GetCurrentTeamIndex() != myTeam || !modhelpers->IsAlive(other->GetEntity()))
-		{
-			return;
-		}
-
-		const IMovement* mover = other->GetMovementInterface();
-
-		// must be using the same elevator from the same floor
-		if (mover->m_elevator != m_elevator || mover->m_fromFloor != m_fromFloor)
-		{
-			return;
-		}
-
-		if (mover->m_elevatorState == pressedState)
-		{
-			status = ElevatorButtonStatus::BUTTON_PRESSED;
-			return;
-		}
-
-		if (mover->m_elevatorState == pressingState)
-		{
-			const float otherRange = (buttonPos - other->GetEyeOrigin()).Length();
-
-			// ties go to the lower client index
-			if (otherRange < myRange || (otherRange == myRange && other->GetIndex() < myIndex))
-			{
-				status = ElevatorButtonStatus::BUTTON_TEAMMATE_NEARER;
-			}
-		}
-	};
-
-	extmanager->ForEachBot(func);
-	return status;
-}
-
 IMovement::ElevatorState IMovement::EState_CallElevator()
 {
 	/* Move towars the elevator call button and press it. Fails if the call button is invalid. */
+
+	CBaseEntity* callbutton = m_fromFloor->call_button.handle.Get();
+
+	if (callbutton == nullptr)
+	{
+		return ElevatorState::NOT_USING_ELEVATOR;
+	}
 
 	if (!m_elevatorTimeout.HasStarted())
 	{
@@ -3292,9 +3317,17 @@ IMovement::ElevatorState IMovement::EState_CallElevator()
 		return ElevatorState::ENTER_ELEVATOR;
 	}
 
-	CBaseEntity* callbutton = m_fromFloor->call_button.handle.Get();
+	if (bool locked = false; entprops->GetEntPropBool(callbutton, Prop_Data, "m_bLocked", locked))
+	{
+		if (locked)
+		{
+			// if the button is locked, wait until it's unlocked
+			return ElevatorState::CALL_ELEVATOR;
+		}
+	}
+	
 	CBaseBot* bot = GetBot();
-	float minrange = (CBaseExtPlayer::PLAYER_USE_RADIUS * 0.7f);
+	float minrange = (CBaseExtPlayer::PLAYER_USE_RADIUS * 0.9f);
 
 	if (m_fromFloor->shootable_button)
 	{
@@ -3307,29 +3340,14 @@ IMovement::ElevatorState IMovement::EState_CallElevator()
 		}
 	}
 
-	if (callbutton == nullptr)
+	// leave pressing the call button to the operator
+	if (!m_elevator->IsOperator(bot))
 	{
-		return ElevatorState::NOT_USING_ELEVATOR;
-	}
-
-	ElevatorButtonStatus buttonStatus = GetElevatorButtonStatus(callbutton, ElevatorState::CALL_ELEVATOR, ElevatorState::WAIT_FOR_ELEVATOR);
-
-	if (buttonStatus == ElevatorButtonStatus::BUTTON_PRESSED)
-	{
-		if (bot->IsDebugging(BOTDEBUG_MOVEMENT))
+		if (!m_elevator->HasOperator())
 		{
-			bot->DebugPrintToConsole(255, 105, 180, "%s Elevator already called by a teammate!\n", bot->GetDebugIdentifier());
-		}
-
-		return ElevatorState::WAIT_FOR_ELEVATOR;
-	}
-
-	if (buttonStatus == ElevatorButtonStatus::BUTTON_TEAMMATE_NEARER)
-	{
-		// let the teammate press it, wait at the wait position
-		if (!m_fromFloor->wait_position.IsZero(0.5f) && bot->GetRangeTo(m_fromFloor->wait_position) > IMovement::ELEV_MOVE_RANGE)
-		{
-			MoveTowards(m_fromFloor->wait_position, MOVEWEIGHT_CRITICAL);
+			// take over the current elevator
+			m_elevator->OperateElevator(bot, 30.0f);
+			return ElevatorState::CALL_ELEVATOR;
 		}
 
 		return ElevatorState::CALL_ELEVATOR;
@@ -3350,7 +3368,10 @@ IMovement::ElevatorState IMovement::EState_CallElevator()
 				}
 				else
 				{
-					bot->GetControlInterface()->PressUseButton();
+					if (!UtilHelpers::io::FireInput(callbutton, "InputUse", bot->GetEntity(), bot->GetEntity(), {}))
+					{
+						bot->GetControlInterface()->PressUseButton();
+					}
 				}
 
 				return ElevatorState::WAIT_FOR_ELEVATOR;
@@ -3392,6 +3413,13 @@ IMovement::ElevatorState IMovement::EState_WaitForElevator()
 	if (m_fromFloor->is_here)
 	{
 		m_elevatorTimeout.Invalidate();
+		
+		if (m_elevator->GetNumRiders() > 1)
+		{
+			// give some time for bots to enter
+			m_elevator->WaitForRider(2.0f);
+		}
+
 		return ElevatorState::ENTER_ELEVATOR;
 	}
 
@@ -3414,6 +3442,18 @@ IMovement::ElevatorState IMovement::EState_EnterElevator()
 	// get inside the elevator (elevator nav area center)
 
 	CBaseBot* me = GetBot();
+
+	if (!m_elevator->IsOperator(me))
+	{
+		// constantly yell for the operator to wait for me
+		m_elevator->WaitForRider(1.0f);
+	}
+
+	if (!m_fromFloor->is_here)
+	{
+		// failed to enter and elevator left without me
+		return ElevatorState::NOT_USING_ELEVATOR;
+	}
 
 	const Vector& pos = m_fromFloor->GetArea()->GetCenter();
 	MoveTowards(pos, MOVEWEIGHT_CRITICAL);
@@ -3446,37 +3486,22 @@ IMovement::ElevatorState IMovement::EState_OperateElevator()
 
 	CBaseBot* me = GetBot();
 
-	if (!m_elevatorTimeout.HasStarted())
+	if (!m_elevator->IsOperator(me))
 	{
-		m_elevatorTimeout.Start(m_elevator->IsMultiFloorElevator() ? 10.0f : 5.0f); // 10 seconds for multi floor type, else 5
-	}
-
-	if (m_elevatorTimeout.IsElapsed())
-	{
-		if (me->IsDebugging(BOTDEBUG_MOVEMENT))
+		if (!m_elevator->HasOperator())
 		{
-			me->DebugPrintToConsole(255, 105, 180, "%s Operate Elevator timed out!\n", me->GetDebugIdentifier());
+			// take over the current elevator
+			m_elevator->OperateElevator(me, 30.0f);
 		}
 
-		return ElevatorState::NOT_USING_ELEVATOR;
-	}
+		auto floor = m_elevator->GetStoppedFloor();
 
-	ElevatorButtonStatus buttonStatus = GetElevatorButtonStatus(button, ElevatorState::OPERATE_ELEVATOR, ElevatorState::RIDE_ELEVATOR);
-
-	if (buttonStatus == ElevatorButtonStatus::BUTTON_PRESSED)
-	{
-		if (me->IsDebugging(BOTDEBUG_MOVEMENT))
+		if (floor != m_fromFloor)
 		{
-			me->DebugPrintToConsole(255, 105, 180, "%s Elevator already operated by a teammate!\n", me->GetDebugIdentifier());
+			// elevator left
+			return ElevatorState::RIDE_ELEVATOR;
 		}
 
-		m_elevatorTimeout.Invalidate();
-		return ElevatorState::RIDE_ELEVATOR;
-	}
-
-	if (buttonStatus == ElevatorButtonStatus::BUTTON_TEAMMATE_NEARER)
-	{
-		// let the teammate press it, stay where I am
 		return ElevatorState::OPERATE_ELEVATOR;
 	}
 
@@ -3499,6 +3524,11 @@ IMovement::ElevatorState IMovement::EState_OperateElevator()
 
 	if ((me->GetEyeOrigin() - pos).IsLengthLessThan(minrange))
 	{
+		if (m_elevator->IsWaitingForRiders())
+		{
+			return ElevatorState::WAIT_FOR_RIDERS;
+		}
+
 		if (me->GetControlInterface()->IsAimOnTarget())
 		{
 			if (m_fromFloor->shootable_button)
@@ -3507,7 +3537,17 @@ IMovement::ElevatorState IMovement::EState_OperateElevator()
 			}
 			else
 			{
-				me->GetControlInterface()->PressUseButton();
+				/*
+				* Cheat: Try to send the "USE" input directly. Bots always aims at the button's center but this won't work if the button is made out of multiple brushes.
+				* The center is the AABB center and the bot actually needs to aim on the button's BSP model to use it.
+				* This means parsing the BSP model data and figuring out the closest button brush to the bot.
+				* Too complex and parsing BSP files is a can of worms.
+				* This little cheat is simple and the distance check before will prevent bots from pressing the buttom from far away.
+				*/
+				if (!UtilHelpers::io::FireInput(button, "InputUse", me->GetEntity(), me->GetEntity(), {}))
+				{
+					me->GetControlInterface()->PressUseButton();
+				}
 			}
 
 			m_elevatorTimeout.Invalidate();
@@ -3516,6 +3556,18 @@ IMovement::ElevatorState IMovement::EState_OperateElevator()
 	}
 
 	return ElevatorState::OPERATE_ELEVATOR;
+}
+
+IMovement::ElevatorState IMovement::EState_WaitForRiders()
+{
+	m_elevatorTimeout.Invalidate();
+
+	if (!m_elevator->IsWaitingForRiders())
+	{
+		return ElevatorState::OPERATE_ELEVATOR;
+	}
+
+	return ElevatorState::WAIT_FOR_RIDERS;
 }
 
 IMovement::ElevatorState IMovement::EState_RideElevator()
