@@ -858,7 +858,25 @@ TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskUpdate(CZPSBot* bot)
 			}
 		}
 
-		if (input->IsAimOnTarget() && !modhelpers->IsUseObstructed(bot->GetEntity(), button, &obstruction, &usePos))
+		bool obstructed = true;
+
+		if (input->IsAimOnTarget())
+		{
+			obstructed = modhelpers->IsUseObstructed(bot->GetEntity(), button, &obstruction, &usePos);
+
+			// The closest point of a recessed button (set back in a wall) can sit behind the surrounding
+			// world geometry while its center is still visible. Retry against the center.
+			if (obstructed && obstruction != nullptr && UtilHelpers::IndexOfEntity(obstruction) == 0)
+			{
+				if (!modhelpers->IsUseObstructed(bot->GetEntity(), button, nullptr, &buttonPos))
+				{
+					obstructed = false;
+					obstruction = nullptr;
+				}
+			}
+		}
+
+		if (!obstructed)
 		{
 			input->PressUseButton();
 
