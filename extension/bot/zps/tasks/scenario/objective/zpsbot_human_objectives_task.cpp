@@ -707,6 +707,14 @@ TaskEventResponseResult<CZPSBot> CZPSBotObjectiveMoveToEntity::OnMoveToSuccess(C
 	return TryToMaintain(PRIORITY_MEDIUM);
 }
 
+CZPSBotObjectiveUseButtonTask::CZPSBotObjectiveUseButtonTask(CBaseEntity* button) :
+	CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>(button), m_button(button)
+{
+	m_isMomentaryRotButton = sdk::buttons::IsMomentaryRotButton(button);
+	m_initialButtonPos = m_isMomentaryRotButton ? sdk::buttons::ComputeMomentaryRotButtonPos(button) : -1.0f;
+	m_waiting = false;
+}
+
 void CZPSBotObjectiveUseButtonTask::AddActiveBot(int client)
 {
 	if (!IsActiveBot(client))
@@ -728,24 +736,25 @@ bool CZPSBotObjectiveUseButtonTask::IsActiveBot(int client)
 TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskStart(CZPSBot* bot, AITask<CZPSBot>* pastTask)
 {
 	AddActiveBot(bot->GetIndex());
-	return Continue();
+	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::OnTaskStart(bot, pastTask);
 }
 
 void CZPSBotObjectiveUseButtonTask::OnTaskEnd(CZPSBot* bot, AITask<CZPSBot>* nextTask)
 {
 	RemoveActiveBot(bot->GetIndex());
+	CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::OnTaskEnd(bot, nextTask);
 }
 
 bool CZPSBotObjectiveUseButtonTask::OnTaskPause(CZPSBot* bot, AITask<CZPSBot>* nextTask)
 {
 	RemoveActiveBot(bot->GetIndex());
-	return true;
+	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::OnTaskPause(bot, nextTask);
 }
 
 TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskResume(CZPSBot* bot, AITask<CZPSBot>* pastTask)
 {
 	AddActiveBot(bot->GetIndex());
-	return Continue();
+	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::OnTaskResume(bot, pastTask);
 }
 
 bool CZPSBotObjectiveUseButtonTask::IsAnotherBotCloser(CZPSBot* bot, const Vector& buttonPos) const
@@ -778,7 +787,7 @@ bool CZPSBotObjectiveUseButtonTask::IsAnotherBotCloser(CZPSBot* bot, const Vecto
 
 		const float otherRange = (buttonPos - other->GetEyeOrigin()).Length();
 
-		if (otherRange > COMPETE_RADIUS)
+		if (otherRange > CLOSE_DISTANCE)
 		{
 			return;
 		}
@@ -796,16 +805,6 @@ bool CZPSBotObjectiveUseButtonTask::IsAnotherBotCloser(CZPSBot* bot, const Vecto
 
 TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskUpdate(CZPSBot* bot)
 {
-	if (m_timeout.HasStarted() && m_timeout.IsElapsed())
-	{
-		return Done("Task timed out!");
-	}
-
-	if (bot->GetMovementInterface()->IsControllingMovements())
-	{
-		return Continue();
-	}
-
 	CBaseEntity* button = m_button.Get();
 
 	if (!button)
@@ -821,152 +820,84 @@ TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskUpdate(CZPSBot* bot)
 		return Done("Task is no longer valid!");
 	}
 
-	Vector eyePos = bot->GetEyeOrigin();
+	const Vector eyePos = bot->GetEyeOrigin();
 	Vector buttonPos = UtilHelpers::getWorldSpaceCenter(button);
-	m_rangeToButton = (buttonPos - eyePos).Length();
+	const float range = (buttonPos - eyePos).Length();
 
 	// another survivor bot is nearer the button, hold position and let it press
-	if (m_rangeToButton <= COMPETE_RADIUS && IsAnotherBotCloser(bot, buttonPos))
+	if (range <= CLOSE_DISTANCE && IsAnotherBotCloser(bot, buttonPos))
 	{
 		m_waiting = true;
-		m_timeout.Invalidate();
 		bot->GetControlInterface()->AimAt(buttonPos, IPlayerController::LOOK_INTERESTING, 0.5f, "Waiting for teammate to use the button.");
 		return Continue();
 	}
 
 	m_waiting = false;
 
-	if (m_rangeToButton <= CBaseExtPlayer::PLAYER_USE_RADIUS)
+	// Handle +USE obstructions the base task gives up on. The base task aims at the button while in use range.
+	if (range <= CBaseExtPlayer::PLAYER_USE_RADIUS && bot->GetControlInterface()->IsAimOnTarget())
 	{
 		Vector usePos;
 		UtilHelpers::math::CalcClosestPointOfEntity(button, eyePos, usePos);
-
-		IPlayerController* input = bot->GetControlInterface();
-		input->AimAt(buttonPos, IPlayerController::LOOK_PRIORITY, 0.5f, "Looking at USE entity!");
 		CBaseEntity* obstruction = nullptr;
 
-		if (!m_timeout.HasStarted())
+		if (modhelpers->IsUseObstructed(bot->GetEntity(), button, &obstruction, &usePos) && obstruction != nullptr)
 		{
-			if (m_isMomentaryRotButton)
+			// Another player is in the way: send the use input directly. Momentary buttons need +USE held, leave them to the base task.
+			if (!m_isMomentaryRotButton && modhelpers->IsPlayer(obstruction))
 			{
-				// these buttons may take a longer time to press
-				m_timeout.Start(30.0f);
-			}
-			else
-			{
-				m_timeout.Start(5.0f);
-			}
-		}
+				if (bot->IsDebugging(BOTDEBUG_TASKS))
+				{
+					bot->DebugPrintToConsole(255, 255, 0, "%s OBJECTIVE USE BUTTON: +USE IS OBSTRUCTED BY PLAYER \"%s\", SENDING USE INPUT! \n",
+						bot->GetDebugIdentifier(), UtilHelpers::textformat::FormatEntity(obstruction));
+				}
 
-		bool obstructed = true;
-
-		if (input->IsAimOnTarget())
-		{
-			obstructed = modhelpers->IsUseObstructed(bot->GetEntity(), button, &obstruction, &usePos);
+				if (UtilHelpers::io::FirePlayerUse(button, bot->GetEntity(), bot->GetEntity()))
+				{
+					return Done("Use input sent!");
+				}
+			}
 
 			// The closest point of a recessed button (set back in a wall) can sit behind the surrounding
 			// world geometry while its center is still visible. Retry against the center.
-			if (obstructed && obstruction != nullptr && UtilHelpers::IndexOfEntity(obstruction) == 0)
+			if (UtilHelpers::IndexOfEntity(obstruction) == 0 && !modhelpers->IsUseObstructed(bot->GetEntity(), button, nullptr, &buttonPos))
 			{
-				if (!modhelpers->IsUseObstructed(bot->GetEntity(), button, nullptr, &buttonPos))
+				bot->GetControlInterface()->PressUseButton();
+
+				if (!m_isMomentaryRotButton)
 				{
-					obstructed = false;
-					obstruction = nullptr;
+					return Done("Use button pressed!");
 				}
-			}
-		}
 
-		if (!obstructed)
-		{
-			input->PressUseButton();
-
-			if (m_isMomentaryRotButton)
-			{
 				float pos = sdk::buttons::ComputeMomentaryRotButtonPos(button);
 
 				if ((pos == 0.0f || pos == 1.0f) && pos != m_initialButtonPos)
 				{
 					return Done("Momentary button reached end position!");
 				}
-
-				return Continue();
-			}
-
-			return Done("Use button pressed!");
-		}
-
-		if (obstruction)
-		{
-			if (bot->IsDebugging(BOTDEBUG_TASKS))
-			{
-				bot->DebugPrintToConsole(255, 255, 0, "%s OBJECTIVE USE BUTTON: +USE IS OBSTRUCTED BY \"%s\"! \n",
-					bot->GetDebugIdentifier(), UtilHelpers::textformat::FormatEntity(obstruction));
-			}
-
-			if (bot->IsAbleToBreak(obstruction))
-			{
-				m_timeout.Invalidate();
-				bot->GetMovementInterface()->BreakObstacle(obstruction);
-				return Continue();
 			}
 		}
 	}
 
-	if (m_nav.NeedsRepath())
-	{
-		CZPSBotPathCost cost(bot);
-
-		if (!m_nav.ComputePathToPosition(bot, buttonPos, cost))
-		{
-			if (m_counter.Increase())
-			{
-				return Done("Too many pathing failures!");
-			}
-		}
-	}
-
-	m_nav.Update(bot);
-	return Continue();
-}
-
-TaskEventResponseResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnStuck(CZPSBot* bot)
-{
-	m_nav.Invalidate();
-
-	if (m_counter.Increase())
-	{
-		return TryDone(PRIORITY_CRITICAL, "Too many pathing failures!");
-	}
-
-	return TryToMaintain(PRIORITY_MEDIUM);
-}
-
-TaskEventResponseResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnMoveToFailure(CZPSBot* bot, CPath* path, IEventListener::MovementFailureType reason)
-{
-	if (m_counter.Increase())
-	{
-		return TryDone(PRIORITY_CRITICAL, "Too many pathing failures!");
-	}
-
-	return TryToMaintain(PRIORITY_MEDIUM);
+	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::OnTaskUpdate(bot);
 }
 
 QueryAnswerType CZPSBotObjectiveUseButtonTask::ShouldAttack(CBaseBot* me, const CKnownEntity* them)
 {
-	if (!m_waiting && m_rangeToButton <= COMPETE_RADIUS)
+	if (m_waiting)
 	{
-		return ANSWER_NO;
+		return ANSWER_UNDEFINED;
 	}
 
-	return ANSWER_UNDEFINED;
+	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::ShouldAttack(me, them);
 }
 
 QueryAnswerType CZPSBotObjectiveUseButtonTask::ShouldHurry(CBaseBot* me)
 {
-	if (!m_waiting && m_rangeToButton <= COMPETE_RADIUS)
+	if (m_waiting)
 	{
-		return ANSWER_YES;
+		return ANSWER_UNDEFINED;
 	}
 
-	return ANSWER_UNDEFINED;
+	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::ShouldHurry(me);
 }

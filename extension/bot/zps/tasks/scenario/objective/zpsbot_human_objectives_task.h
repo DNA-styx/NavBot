@@ -129,29 +129,16 @@ private:
 };
 
 // Press the objective button. Only the survivor bot nearest to the button presses it, the others hold position.
-class CZPSBotObjectiveUseButtonTask : public AITask<CZPSBot>
+class CZPSBotObjectiveUseButtonTask : public CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>
 {
 public:
-	CZPSBotObjectiveUseButtonTask(CBaseEntity* button) :
-		m_button(button)
-	{
-		m_rangeToButton = std::numeric_limits<float>::max();
-		m_waiting = false;
-		m_isMomentaryRotButton = sdk::buttons::IsMomentaryRotButton(button);
-		m_initialButtonPos = m_isMomentaryRotButton ? sdk::buttons::ComputeMomentaryRotButtonPos(button) : -1.0f;
-	}
-
-	// Radius around the button where other survivor bots are counted as competing for it.
-	static constexpr float COMPETE_RADIUS = 256.0f;
+	CZPSBotObjectiveUseButtonTask(CBaseEntity* button);
 
 	TaskResult<CZPSBot> OnTaskStart(CZPSBot* bot, AITask<CZPSBot>* pastTask) override;
 	TaskResult<CZPSBot> OnTaskUpdate(CZPSBot* bot) override;
 	void OnTaskEnd(CZPSBot* bot, AITask<CZPSBot>* nextTask) override;
 	bool OnTaskPause(CZPSBot* bot, AITask<CZPSBot>* nextTask) override;
 	TaskResult<CZPSBot> OnTaskResume(CZPSBot* bot, AITask<CZPSBot>* pastTask) override;
-
-	TaskEventResponseResult<CZPSBot> OnStuck(CZPSBot* bot) override;
-	TaskEventResponseResult<CZPSBot> OnMoveToFailure(CZPSBot* bot, CPath* path, IEventListener::MovementFailureType reason) override;
 
 	QueryAnswerType ShouldAttack(CBaseBot* me, const CKnownEntity* them) override;
 	QueryAnswerType ShouldHurry(CBaseBot* me) override;
@@ -160,13 +147,9 @@ public:
 
 private:
 	CHandle<CBaseEntity> m_button;
-	CMeshNavigator m_nav;
-	CPathFailCounter m_counter;
-	CountdownTimer m_timeout;
-	float m_rangeToButton;
-	bool m_waiting;
 	bool m_isMomentaryRotButton;
 	float m_initialButtonPos;
+	bool m_waiting;
 
 	// Client indexes of bots currently running this task.
 	static inline std::vector<int> s_activeBots;
