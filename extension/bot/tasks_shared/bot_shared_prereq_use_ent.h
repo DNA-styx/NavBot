@@ -7,6 +7,7 @@
 #include <bot/basebot_pathcost.h>
 #include <bot/interfaces/path/meshnavigator.h>
 #include <sdkports/sdk_timers.h>
+#include <navmesh/nav_mesh.h>
 #include <navmesh/nav_prereq.h>
 
 /**
@@ -23,6 +24,7 @@ public:
 	{
 		m_prereq = prereq;
 		m_failCount = 0;
+		m_usingFallbackGoal = false;
 	}
 
 	TaskResult<BT> OnTaskStart(BT* bot, AITask<BT>* pastTask) override;
@@ -40,6 +42,9 @@ private:
 	Vector m_goal;
 	int m_failCount;
 	const CNavPrerequisite* m_prereq;
+	bool m_usingFallbackGoal;
+
+	bool SelectFallbackGoal(BT* bot, const Vector& entPos);
 };
 
 template<typename BT, typename CT>
@@ -53,6 +58,7 @@ inline TaskResult<BT> CBotSharedPrereqUseEntityTask<BT, CT>::OnTaskStart(BT* bot
 	}
 
 	m_goal = UtilHelpers::getWorldSpaceCenter(useEnt);
+	m_usingFallbackGoal = false;
 	m_lookDelay.Invalidate();
 
 	return AITask<BT>::Continue();
@@ -75,7 +81,17 @@ inline TaskResult<BT> CBotSharedPrereqUseEntityTask<BT, CT>::OnTaskUpdate(BT* bo
 	{
 		m_nav.StartRepathTimer();
 
-		if (!m_nav.ComputePathToPosition(bot, m_goal, m_pathCost))
+		bool foundPath = m_nav.ComputePathToPosition(bot, m_goal, m_pathCost);
+
+		// The goal is the entity's center. For a button set into a wall, the center can be behind the wall surface and
+		// no nav area passes the goal area line of sight check. Retry once with the closest point of the nearest area.
+		if (!foundPath && !m_usingFallbackGoal && SelectFallbackGoal(bot, entPos))
+		{
+			m_usingFallbackGoal = true;
+			foundPath = m_nav.ComputePathToPosition(bot, m_goal, m_pathCost);
+		}
+
+		if (!foundPath)
 		{
 			return AITask<BT>::Done("No path to goal!");
 		}
@@ -107,6 +123,27 @@ inline TaskResult<BT> CBotSharedPrereqUseEntityTask<BT, CT>::OnTaskUpdate(BT* bo
 	}
 
 	return AITask<BT>::Continue();
+}
+
+template<typename BT, typename CT>
+inline bool CBotSharedPrereqUseEntityTask<BT, CT>::SelectFallbackGoal(BT* bot, const Vector& entPos)
+{
+	CNavArea* area = TheNavMesh->GetNearestNavArea(entPos, CPath::PATH_GOAL_MAX_DISTANCE_TO_AREA, false, false, bot->GetCurrentTeamIndex());
+
+	if (!area)
+	{
+		return false;
+	}
+
+	area->GetClosestPointOnArea(entPos, &m_goal);
+
+	if (bot->IsDebugging(BOTDEBUG_TASKS))
+	{
+		bot->DebugPrintToConsole(255, 255, 0, "%s PREREQ USE ENTITY: NO PATH TO ENTITY CENTER, USING AREA #%u AT <%3.2f, %3.2f, %3.2f>! \n",
+			bot->GetDebugIdentifier(), area->GetID(), m_goal.x, m_goal.y, m_goal.z);
+	}
+
+	return true;
 }
 
 template<typename BT, typename CT>
