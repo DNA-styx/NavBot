@@ -787,7 +787,8 @@ bool CZPSBotObjectiveUseButtonTask::IsAnotherBotCloser(CZPSBot* bot, const Vecto
 
 		const float otherRange = (buttonPos - other->GetEyeOrigin()).Length();
 
-		if (otherRange > CLOSE_DISTANCE)
+		// only hold back for a teammate already within use range, a closer bot may be unable to reach the button (ie: on the floor below it)
+		if (otherRange > CBaseExtPlayer::PLAYER_USE_RADIUS)
 		{
 			return;
 		}
