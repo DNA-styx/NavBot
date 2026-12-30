@@ -8,6 +8,8 @@
 #include <bot/tasks_shared/bot_shared_escort_entity.h>
 #include <bot/tasks_shared/bot_shared_use_entity.h>
 #include <bot/tasks_shared/bot_shared_default_combat_tasks.h>
+#include <navmesh/nav_mesh.h>
+#include <sdkports/sdk_traces.h>
 #include "zpsbot_human_objectives_task.h"
 
 AITask<CZPSBot>* CZPSBotObjectiveFindItemTask::InitialNextTask(CZPSBot* bot)
@@ -714,6 +716,7 @@ CZPSBotObjectiveUseButtonTask::CZPSBotObjectiveUseButtonTask(CBaseEntity* button
 	m_isMomentaryRotButton = sdk::buttons::IsMomentaryRotButton(button);
 	m_initialButtonPos = m_isMomentaryRotButton ? sdk::buttons::ComputeMomentaryRotButtonPos(button) : -1.0f;
 	m_waiting = false;
+	m_hasUseSpot = false;
 }
 
 void CZPSBotObjectiveUseButtonTask::AddActiveBot(int client)
@@ -737,6 +740,16 @@ bool CZPSBotObjectiveUseButtonTask::IsActiveBot(int client)
 TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskStart(CZPSBot* bot, AITask<CZPSBot>* pastTask)
 {
 	AddActiveBot(bot->GetIndex());
+
+	CBaseEntity* button = m_button.Get();
+	m_hasUseSpot = button != nullptr && SelectUseSpot(bot, button);
+
+	if (m_hasUseSpot && bot->IsDebugging(BOTDEBUG_TASKS))
+	{
+		bot->DebugPrintToConsole(255, 255, 0, "%s OBJECTIVE USE BUTTON: NEAREST AREA HAS NO CLEAR USE LINE, USING SPOT <%g %g %g>! \n",
+			bot->GetDebugIdentifier(), m_useSpot.x, m_useSpot.y, m_useSpot.z);
+	}
+
 	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::OnTaskStart(bot, pastTask);
 }
 
@@ -758,13 +771,112 @@ TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskResume(CZPSBot* bot, AI
 	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::OnTaskResume(bot, pastTask);
 }
 
-bool CZPSBotObjectiveUseButtonTask::IsAnotherBotCloser(CZPSBot* bot, const Vector& buttonPos) const
+TaskEventResponseResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnStuck(CZPSBot* bot)
+{
+	m_useSpotNav.Invalidate();
+	return CBotSharedUseEntityTask<CZPSBot, CZPSBotPathCost>::OnStuck(bot);
+}
+
+bool CZPSBotObjectiveUseButtonTask::IsUseLineClear(const Vector& from, CBaseEntity* button, const Vector& buttonPos)
+{
+	// same contents as the game's +USE trace (see IModHelpers::IsUseObstructed), players are ignored
+	constexpr int useableContents = MASK_SOLID | CONTENTS_DEBRIS | CONTENTS_PLAYERCLIP;
+
+	trace::CTraceFilterNoNPCsOrPlayers filter(nullptr, COLLISION_GROUP_NONE);
+	trace_t tr;
+	trace::line(from, buttonPos, useableContents, &filter, tr);
+
+	return !tr.startsolid && (tr.fraction >= 1.0f || tr.m_pEnt == button);
+}
+
+bool CZPSBotObjectiveUseButtonTask::SelectUseSpot(CZPSBot* bot, CBaseEntity* button)
+{
+	const Vector buttonPos = UtilHelpers::getWorldSpaceCenter(button);
+	const Vector eyeOffset(0.0f, 0.0f, bot->GetEyeOrigin().z - bot->GetAbsOrigin().z);
+	Vector point;
+
+	// The base task paths to the nav area nearest the button. Keep it when the button can be used from there.
+	CNavArea* nearest = TheNavMesh->GetNearestNavArea(buttonPos, CPath::PATH_GOAL_MAX_DISTANCE_TO_AREA, true, true);
+
+	if (nearest)
+	{
+		nearest->GetClosestPointOnArea(buttonPos, &point);
+		const Vector eye = point + eyeOffset;
+
+		if ((eye - buttonPos).Length() <= CBaseExtPlayer::PLAYER_USE_RADIUS && IsUseLineClear(eye, button, buttonPos))
+		{
+			return false;
+		}
+	}
+
+	// That area can be behind the button (ie: the far side of a machine), find the nearest spot with a clear use line.
+	const int team = bot->GetCurrentTeamIndex();
+	float bestRange = std::numeric_limits<float>::max();
+	bool found = false;
+
+	auto func = [this, &button, &buttonPos, &eyeOffset, &team, &bestRange, &found](CNavArea* area) {
+		if (area->IsBlocked(team))
+		{
+			return true;
+		}
+
+		Vector close;
+		area->GetClosestPointOnArea(buttonPos, &close);
+		const Vector eye = close + eyeOffset;
+		const float range = (eye - buttonPos).Length();
+
+		if (range > CBaseExtPlayer::PLAYER_USE_RADIUS || range >= bestRange)
+		{
+			return true;
+		}
+
+		if (!IsUseLineClear(eye, button, buttonPos))
+		{
+			return true;
+		}
+
+		bestRange = range;
+		m_useSpot = close;
+		found = true;
+		return true;
+	};
+
+	TheNavMesh->ForAllAreasInRadius(func, buttonPos, USE_SPOT_SEARCH_RADIUS);
+	return found;
+}
+
+TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::MoveToUseSpot(CZPSBot* bot)
+{
+	if (bot->GetMovementInterface()->IsControllingMovements())
+	{
+		return Continue();
+	}
+
+	if (m_useSpotNav.NeedsRepath())
+	{
+		CZPSBotPathCost cost(bot);
+
+		if (!m_useSpotNav.ComputePathToPosition(bot, m_useSpot, cost, 0.0f, false))
+		{
+			// no path to the spot, go for the button as before
+			m_hasUseSpot = false;
+			return Continue();
+		}
+
+		m_useSpotNav.StartRepathTimer();
+	}
+
+	m_useSpotNav.Update(bot);
+	return Continue();
+}
+
+bool CZPSBotObjectiveUseButtonTask::IsAnotherBotCloser(CZPSBot* bot, CBaseEntity* button, const Vector& buttonPos) const
 {
 	const float myRange = (buttonPos - bot->GetEyeOrigin()).Length();
 	const int myIndex = bot->GetIndex();
 	bool closer = false;
 
-	auto func = [&bot, &buttonPos, &myRange, &myIndex, &closer](CBaseBot* other) {
+	auto func = [&bot, &button, &buttonPos, &myRange, &myIndex, &closer](CBaseBot* other) {
 		if (closer || other == bot)
 		{
 			return;
@@ -797,7 +909,11 @@ bool CZPSBotObjectiveUseButtonTask::IsAnotherBotCloser(CZPSBot* bot, const Vecto
 		// ties go to the lower client index
 		if (otherRange < myRange || (otherRange == myRange && other->GetIndex() < myIndex))
 		{
-			closer = true;
+			// a teammate without a clear use line can't press it (ie: behind a machine or below it)
+			if (IsUseLineClear(other->GetEyeOrigin(), button, buttonPos))
+			{
+				closer = true;
+			}
 		}
 	};
 
@@ -827,7 +943,7 @@ TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskUpdate(CZPSBot* bot)
 	const float range = (buttonPos - eyePos).Length();
 
 	// another survivor bot is nearer the button, hold position and let it press
-	if (range <= CLOSE_DISTANCE && IsAnotherBotCloser(bot, buttonPos))
+	if (range <= CLOSE_DISTANCE && IsAnotherBotCloser(bot, button, buttonPos))
 	{
 		m_waiting = true;
 		bot->GetControlInterface()->AimAt(buttonPos, IPlayerController::LOOK_INTERESTING, 0.5f, "Waiting for teammate to use the button.");
@@ -835,6 +951,31 @@ TaskResult<CZPSBot> CZPSBotObjectiveUseButtonTask::OnTaskUpdate(CZPSBot* bot)
 	}
 
 	m_waiting = false;
+
+	// Walk to the spot picked in OnTaskStart until the button can be used from where the bot stands.
+	if (m_hasUseSpot)
+	{
+		if (range <= CBaseExtPlayer::PLAYER_USE_RADIUS && IsUseLineClear(eyePos, button, buttonPos))
+		{
+			// stay here, the base task would walk on to the nav area nearest the button
+			IPlayerController* input = bot->GetControlInterface();
+			input->AimAt(buttonPos, IPlayerController::LOOK_PRIORITY, 0.5f, "Looking at USE entity!");
+
+			if (!input->IsAimOnTarget())
+			{
+				return Continue();
+			}
+		}
+		else if ((bot->GetAbsOrigin() - m_useSpot).Length2D() <= USE_SPOT_REACHED_RANGE)
+		{
+			// at the spot and still unable to use the button, go for the button as before
+			m_hasUseSpot = false;
+		}
+		else
+		{
+			return MoveToUseSpot(bot);
+		}
+	}
 
 	// Handle +USE obstructions the base task gives up on. The base task aims at the button while in use range.
 	if (range <= CBaseExtPlayer::PLAYER_USE_RADIUS && bot->GetControlInterface()->IsAimOnTarget())

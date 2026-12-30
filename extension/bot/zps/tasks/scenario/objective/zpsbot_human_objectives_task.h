@@ -140,6 +140,8 @@ public:
 	bool OnTaskPause(CZPSBot* bot, AITask<CZPSBot>* nextTask) override;
 	TaskResult<CZPSBot> OnTaskResume(CZPSBot* bot, AITask<CZPSBot>* pastTask) override;
 
+	TaskEventResponseResult<CZPSBot> OnStuck(CZPSBot* bot) override;
+
 	QueryAnswerType ShouldAttack(CBaseBot* me, const CKnownEntity* them) override;
 	QueryAnswerType ShouldHurry(CBaseBot* me) override;
 
@@ -150,6 +152,14 @@ private:
 	bool m_isMomentaryRotButton;
 	float m_initialButtonPos;
 	bool m_waiting;
+	bool m_hasUseSpot;
+	Vector m_useSpot;
+	CMeshNavigator m_useSpotNav;
+
+	// Search radius for a nav area the button can be used from.
+	static constexpr float USE_SPOT_SEARCH_RADIUS = 256.0f;
+	// 2D distance to consider the bot at the use spot.
+	static constexpr float USE_SPOT_REACHED_RANGE = 24.0f;
 
 	// Client indexes of bots currently running this task.
 	static inline std::vector<int> s_activeBots;
@@ -157,7 +167,10 @@ private:
 	static void AddActiveBot(int client);
 	static void RemoveActiveBot(int client);
 	static bool IsActiveBot(int client);
-	bool IsAnotherBotCloser(CZPSBot* bot, const Vector& buttonPos) const;
+	bool IsAnotherBotCloser(CZPSBot* bot, CBaseEntity* button, const Vector& buttonPos) const;
+	static bool IsUseLineClear(const Vector& from, CBaseEntity* button, const Vector& buttonPos);
+	bool SelectUseSpot(CZPSBot* bot, CBaseEntity* button);
+	TaskResult<CZPSBot> MoveToUseSpot(CZPSBot* bot);
 };
 
 #endif // !__NAVBOT_ZPSBOT_TASKS_SCENARIO_HUMAN_OBJECTIVES_H_
