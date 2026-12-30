@@ -92,7 +92,16 @@ public:
 				}
 			}
 
-			if (input->IsAimOnTarget() && !modhelpers->IsUseObstructed(bot->GetEntity(), entity, &obstruction, &usePos))
+			bool canUse = input->IsAimOnTarget() && !modhelpers->IsUseObstructed(bot->GetEntity(), entity, &obstruction, &usePos);
+
+			// The closest point of a recessed button (set back in a wall) can sit behind the surrounding
+			// world geometry while its center is still visible. Retry against the center.
+			if (!canUse && obstruction && UtilHelpers::IndexOfEntity(obstruction) == 0)
+			{
+				canUse = !modhelpers->IsUseObstructed(bot->GetEntity(), entity, nullptr, &entityPos);
+			}
+
+			if (canUse)
 			{
 				input->PressUseButton();
 
